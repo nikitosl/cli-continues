@@ -23,6 +23,7 @@ import type {
   SqliteSessionRow,
   SqliteV2SessionRow,
   V2ContentPart,
+  V2MessageData,
 } from '../types/schemas.js';
 import {
   OpenCodeMessageSchema,
@@ -31,6 +32,7 @@ import {
   OpenCodeSessionSchema,
   SqliteV2MessageRowSchema,
   SqliteV2SessionRowSchema,
+  V2ContentPartSchema,
   V2MessageDataSchema,
 } from '../types/schemas.js';
 import { countDiffStats, extractStdoutTail } from '../utils/diff.js';
@@ -726,6 +728,39 @@ function hasV2Tables(db: SqliteDatabase): boolean {
   }
 }
 
+function hasSessionPartTable(db: SqliteDatabase): boolean {
+  try {
+    const row = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='session_part'").get();
+    return row !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Content parts of a v2 assistant row. OpenCode 2.4+ leaves `data.content`
+ * empty and stores text/reasoning/tool parts in `session_part`, ordered by
+ * `ordinal`; earlier v2 builds inline them in `data.content`.
+ */
+function readV2AssistantParts(db: SqliteDatabase, messageId: string, data: V2MessageData): V2ContentPart[] {
+  if (data.content && data.content.length > 0) return data.content;
+  if (!hasSessionPartTable(db)) return [];
+
+  const rows = db
+    .prepare('SELECT data FROM session_part WHERE message_id = ? ORDER BY ordinal ASC')
+    .all(messageId) as Array<{ data: string }>;
+  const parts: V2ContentPart[] = [];
+  for (const row of rows) {
+    try {
+      const result = V2ContentPartSchema.safeParse(JSON.parse(row.data));
+      if (result.success) parts.push(result.data);
+    } catch (err) {
+      logger.debug('opencode: failed to parse v2 session_part data', messageId, err);
+    }
+  }
+  return parts;
+}
+
 /**
  * Parse sessions from OpenCode v2 SQLite tables (session_v2 / session_message)
  */
@@ -1023,7 +1058,7 @@ function readMessagesFromV2Sqlite(sessionId: string): ConversationMessage[] {
         if (row.type === 'user') {
           if (data.text) contentParts.push(data.text);
         } else {
-          for (const rawPart of data.content ?? []) {
+          for (const rawPart of readV2AssistantParts(db, row.id, data)) {
             const normalized = normalizeV2Part(rawPart);
             if (!normalized) continue;
             const rendered = renderHighValuePart(normalized);
@@ -1238,8 +1273,8 @@ function extractToolDataFromV2Sqlite(sessionId: string, config: VerbosityConfig)
       // Event-row policy: only assistant rows carry tool activity; excluded
       // event types (synthetic, system, idle, ...) never contribute summaries.
       const rows = db
-        .prepare("SELECT data FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY seq ASC")
-        .all(sessionId) as Array<{ data: string }>;
+        .prepare("SELECT id, data FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY seq ASC")
+        .all(sessionId) as Array<{ id: string; data: string }>;
 
       for (const row of rows) {
         let rawData: unknown;
@@ -1251,7 +1286,7 @@ function extractToolDataFromV2Sqlite(sessionId: string, config: VerbosityConfig)
         }
         const dataResult = V2MessageDataSchema.safeParse(rawData);
         if (!dataResult.success) continue;
-        for (const rawPart of dataResult.data.content ?? []) {
+        for (const rawPart of readV2AssistantParts(db, row.id, dataResult.data)) {
           const normalized = normalizeV2Part(rawPart);
           if (!normalized) continue;
           summarizeOpenCodeToolPart(normalized, collector);

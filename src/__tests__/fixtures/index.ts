@@ -605,6 +605,55 @@ export function createOpenCodeV2SqliteFixture(): FixtureDir {
 }
 
 /**
+ * OpenCode 2.4 layout: assistant rows in `session_message` keep an empty
+ * `content` array and their text/reasoning/tool parts live in `session_part`.
+ */
+export function createOpenCodeV2SessionPartFixture(): FixtureDir {
+  const fixture = createOpenCodeV2SqliteFixture();
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(path.join(fixture.root, 'opencode.db'));
+  const now = Date.now();
+
+  db.exec(`
+    CREATE TABLE session_part (
+      message_id TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      ordinal INTEGER NOT NULL,
+      type TEXT NOT NULL,
+      call_id TEXT,
+      time_created INTEGER NOT NULL,
+      time_updated INTEGER NOT NULL,
+      data TEXT NOT NULL
+    );
+  `);
+  db.prepare('UPDATE session_message SET data = ? WHERE id = ?').run(
+    JSON.stringify({ agent: 'build', model: { providerID: 'test', id: 'test-model' }, content: [] }),
+    'msg_v2_assistant1',
+  );
+
+  const parts = [
+    { type: 'reasoning', text: 'I should inspect login.ts first.' },
+    { type: 'tool', id: 'shell_1', name: 'shell', state: { status: 'completed', input: { command: 'ls' }, content: [{ type: 'text', text: 'login.ts' }], metadata: { exit: 0 } } },
+    { type: 'tool', id: 'edit_1', name: 'edit', state: { status: 'completed', input: { path: '/home/user/project/login.ts', oldString: 'a', newString: 'b' }, metadata: { diff: '--- a/login.ts\n+++ b/login.ts\n@@ -1 +1 @@\n-a\n+b\n' } } },
+    { type: 'text', text: 'Fixed the auth bug from parts.' },
+  ];
+  const insertPart = db.prepare(
+    'INSERT INTO session_part (message_id, session_id, ordinal, type, call_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+  );
+  // Inserted out of order: the parser must follow `ordinal`.
+  [3, 0, 2, 1].forEach((ordinal) => {
+    const part = parts[ordinal]!;
+    insertPart.run(
+      'msg_v2_assistant1', 'ses_v2_root', ordinal, part.type,
+      'id' in part ? part.id : null, now - 3400, now - 3400, JSON.stringify(part),
+    );
+  });
+
+  db.close();
+  return fixture;
+}
+
+/**
  * Create a temporary `.crush/crush.db` SQLite fixture matching the schema the
  * Crush parser introspects (see src/parsers/crush.ts). The fixture lives under
  * `<root>/project/.crush/crush.db` so cwd-ancestor discovery resolves the
