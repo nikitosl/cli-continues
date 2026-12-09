@@ -5,7 +5,11 @@ import * as path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { extractOpenCodeContext, normalizeV2Part, parseOpenCodeSessions } from '../parsers/opencode.js';
 import type { FixtureDir } from './fixtures/index.js';
-import { createOpenCodeSqliteFixture, createOpenCodeV2SqliteFixture } from './fixtures/index.js';
+import {
+  createOpenCodeSqliteFixture,
+  createOpenCodeV2SessionPartFixture,
+  createOpenCodeV2SqliteFixture,
+} from './fixtures/index.js';
 
 describe('OpenCode v2 fixture', () => {
   let fixture: FixtureDir;
@@ -464,3 +468,44 @@ describe('pending tasks across multiple v2 DBs', () => {
     expect(context.pendingTasks).toEqual(['[high] Add tests']);
   });
 });
+
+describe('OpenCode 2.4 assistant parts in session_part', () => {
+  let fixture: FixtureDir;
+
+  beforeAll(() => {
+    fixture = createOpenCodeV2SessionPartFixture();
+    vi.stubEnv('OPENCODE_DB', path.join(fixture.root, 'opencode.db'));
+  });
+
+  afterAll(() => {
+    vi.unstubAllEnvs();
+    fixture.cleanup();
+  });
+
+  async function extractRootContext() {
+    const sessions = await parseOpenCodeSessions();
+    const root = sessions.find((s) => s.id === 'ses_v2_root')!;
+    return extractOpenCodeContext(root);
+  }
+
+  it('reads assistant text and tool calls from session_part in ordinal order', async () => {
+    const context = await extractRootContext();
+    const assistant = context.recentMessages.find((m) => m.role === 'assistant')!;
+
+    expect(assistant.content).toContain('[reasoning]');
+    expect(assistant.content).toContain('Fixed the auth bug from parts.');
+    expect(assistant.content.indexOf('[reasoning]')).toBeLessThan(
+      assistant.content.indexOf('Fixed the auth bug from parts.'),
+    );
+    expect((assistant.toolCalls ?? []).map((t) => t.name)).toEqual(['bash', 'edit']);
+  });
+
+  it('summarizes tool activity and modified files from session_part', async () => {
+    const context = await extractRootContext();
+
+    expect(context.toolSummaries.map((s) => s.name)).toContain('bash');
+    expect(context.filesModified).toContain('/home/user/project/login.ts');
+    expect(context.markdown).toContain('## Tool Activity');
+  });
+});
+
